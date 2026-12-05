@@ -1,0 +1,121 @@
+name: Build Proprietary-Codec CEF 154 (macOS arm64)
+
+# 一劳永逸云端构建带 H.264 / AAC / HEVC (VideoToolbox 硬解) 的 CEF 154 二进制包
+# 构建完成后自动发布到当前仓库 GitHub Release (cef-proprietary-154.0.34)，
+# 以后任何新开发机运行 ./tools/build-app.sh 都会自动下载一次，零手工配置。
+on:
+  workflow_dispatch:
+    inputs:
+      cef_branch:
+        description: "CEF / Chromium 分支号（对应 cef 154.0.34+g14c5a08+chromium-154.0.8037.98）"
+        required: true
+        default: "8037"
+      cef_version:
+        description: "目标 CEF 版本标签"
+        required: true
+        default: "154.0.34"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space on macOS runner (~60GB+)
+        run: |
+          echo "=== Disk BEFORE cleanup ==="
+          df -h
+          ACTIVE_XCODE="$(xcode-select -p | sed 's|/Contents/Developer||')"
+          echo "Active Xcode: $ACTIVE_XCODE"
+          # 删除未使用的旧版 Xcode、iOS/watchOS/tvOS 模拟器、Android SDK 与冗余工具缓存（Chromium 拉取需要 ~65GB）
+          for x in /Applications/Xcode*.app; do
+            if [ -d "$x" ] && [ "$x" != "$ACTIVE_XCODE" ]; then
+              echo "Removing unused $x"
+              sudo rm -rf "$x" || true
+            fi
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/PrivateFrameworks/CoreSimulator.framework || true
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator" "$HOME/Library/Android" /usr/local/lib/android || true
+          sudo rm -rf /Users/runner/hostedtoolcache /usr/local/share/dotnet "$HOME/.rustup" "$HOME/.cargo" || true
+          brew cleanup --prune=all >/dev/null 2>&1 || true
+          echo "=== Disk AFTER cleanup ==="
+          df -h
+
+      - name: Install depot_tools & automate-git.py
+        run: |
+          mkdir -p "$HOME/cef-work"
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/cef-work/depot_tools"
+          curl -fsSL "https://bitbucket.org/chromiumembedded/cef/raw/master/tools/automate/automate-git.py" -o "$HOME/cef-work/automate-git.py"
+
+      - name: Build CEF with proprietary_codecs=true (H.264 / AAC / HEVC)
+        env:
+          PATH: "/Users/runner/cef-work/depot_tools:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          # 注意：GN_DEFINES 中字符串值不可带引号（gn_args.py 会自动加引号）；is_official_build=true 必须配 chrome_pgo_phase=0
+          GN_DEFINES: "is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome chrome_pgo_phase=0 use_thin_lto=false symbol_level=0 blink_symbol_level=0 v8_symbol_level=0"
+          CEF_ARCHIVE_FORMAT: "tar.bz2"
+        run: |
+          # 使用 depot_tools 自带 Python（避免 Homebrew Python 3.15 兼容性问题）
+          PY_BIN="$HOME/cef-work/depot_tools/python3"
+          [ -x "$PY_BIN" ] || PY_BIN="/usr/bin/python3"
+          echo "Using Python: $($PY_BIN --version)"
+          "$PY_BIN" "$HOME/cef-work/automate-git.py" \
+            --download-dir="$HOME/cef-work/code" \
+            --depot-tools-dir="$HOME/cef-work/depot_tools" \
+            --branch="${{ github.event.inputs.cef_branch }}" \
+            --checkout="14c5a089e8452874cb1a556dc3fde26ed2d87723" \
+            --chromium-checkout="refs/tags/154.0.8037.98" \
+            --no-chromium-history \
+            --minimal-distrib \
+            --no-distrib-docs \
+            --arm64-build \
+            --no-debug-build \
+            --no-debug-tests
+
+      - name: Diagnostics on failure
+        if: failure()
+        env:
+          PATH: "/Users/runner/cef-work/depot_tools:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          GN_DEFINES: "is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome chrome_pgo_phase=0 use_thin_lto=false symbol_level=0 blink_symbol_level=0 v8_symbol_level=0"
+          DEPOT_TOOLS_UPDATE: "0"
+        run: |
+          df -h
+          du -sh "$HOME/cef-work"/* 2>/dev/null || true
+          echo "=== Re-run gclient_hook.py for exact error ==="
+          if [ -f "$HOME/cef-work/code/chromium/src/cef/tools/gclient_hook.py" ]; then
+            cd "$HOME/cef-work/code/chromium/src/cef"
+            python3 -u tools/gclient_hook.py 2>&1 || true
+          fi
+          echo "=== args.gn ==="
+          cat "$HOME/cef-work/code/chromium/src/out/Release_GN_arm64/args.gn" 2>/dev/null || true
+
+      - name: Prepare stable release asset
+        run: |
+          SRC_TAR="$(ls -t "$HOME/cef-work/code/chromium/src/cef/binary_distrib"/cef_binary_*_macosarm64_minimal.tar.bz2 | head -n 1)"
+          OUT_TAR="$HOME/cef-work/cef-${{ github.event.inputs.cef_version }}-macosarm64-proprietary.tar.bz2"
+          cp "$SRC_TAR" "$OUT_TAR"
+          shasum -a 256 "$OUT_TAR" > "${OUT_TAR}.sha256"
+          ls -lh "$OUT_TAR" "${OUT_TAR}.sha256"
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="cef-proprietary-${{ github.event.inputs.cef_version }}"
+          OUT_TAR="$HOME/cef-work/cef-${{ github.event.inputs.cef_version }}-macosarm64-proprietary.tar.bz2"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT_TAR" "${OUT_TAR}.sha256" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$OUT_TAR" "${OUT_TAR}.sha256" \
+              --repo "${{ github.repository }}" \
+              --title "Proprietary-Codec CEF ${{ github.event.inputs.cef_version }} (macOS arm64)" \
+              --notes "Prebuilt CEF ${{ github.event.inputs.cef_version }} with proprietary_codecs=true & ffmpeg_branding=Chrome (native H.264/AAC/HEVC VideoToolbox decode). Auto-fetched by tools/build-app.sh."
+          fi
+
+      - name: Upload backup workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-${{ github.event.inputs.cef_version }}-macosarm64-proprietary
+          path: ~/cef-work/cef-${{ github.event.inputs.cef_version }}-macosarm64-proprietary.tar.bz2
+          retention-days: 30
